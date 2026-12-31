@@ -347,32 +347,11 @@ class LLMAction:
     FENCE_RE = re.compile(r"```[^\n`]*\n(.*?)```|```([^\n`]+)```", re.S)
 
     @staticmethod
-    def _extract_fenced(text: str) -> str:
-        """提取 Markdown 代码块里的内容（兼容代码块前后带说明文字）。"""
-        for match in LLMAction.FENCE_RE.finditer(text):
-            inner = (match.group(1) or match.group(2) or "").strip()
-            if inner:
-                return LLMAction._strip_wrapping(inner)
-        return ""
-
-    @staticmethod
-    def _strip_wrapping(text: str) -> str:
-        """去掉模型偶尔包在正文最外层的 Markdown 代码围栏或成对引号。"""
+    def _strip_quotes(text: str) -> str:
+        """去掉正文最外层的三引号标记或首尾成对引号（中英文）。"""
         text = text.strip()
         while len(text) >= 2:
             before = text
-            # 整段被 Markdown 代码围栏包住：``` / ```text ... ```
-            if (
-                text.startswith("```")
-                and text.endswith("```")
-                and text.count("```") == 2
-            ):
-                inner = text[3:-3]
-                if "\n" in inner:
-                    # 去掉开围栏行（``` 或 ```text），只保留其后正文
-                    inner = inner.split("\n", 1)[1]
-                text = inner.strip()
-            # 未闭合或成对的三引号
             for marker in ('"""', "'''"):
                 if text.startswith(marker):
                     text = text[len(marker) :].strip()
@@ -390,6 +369,15 @@ class LLMAction:
         return text
 
     @staticmethod
+    def _extract_fenced(text: str) -> str:
+        """提取 Markdown 代码块里的内容（兼容代码块前后带说明文字）。"""
+        for match in LLMAction.FENCE_RE.finditer(text):
+            inner = (match.group(1) or match.group(2) or "").strip()
+            if inner:
+                return LLMAction._strip_quotes(inner)
+        return ""
+
+    @staticmethod
     def extract_content(raw: str | None) -> str:
         raw = raw or ""
         start_marker = '"""'
@@ -400,11 +388,11 @@ class LLMAction:
                 content = raw[start + len(start_marker) : end].strip()
                 if content:
                     return content
-        # 模型没按三引号格式输出时，优先取代码块内容，再退化为清理首尾引号后的全文
-        fenced = LLMAction._extract_fenced(raw)
-        if fenced:
-            return fenced
-        return LLMAction._strip_wrapping(raw)
+        # 模型没按三引号格式输出时，优先取代码块内容；空代码块直接视为空结果
+        if "```" in raw:
+            return LLMAction._extract_fenced(raw)
+        # 再退化为去掉首尾三引号/成对引号后的全文
+        return LLMAction._strip_quotes(raw)
 
     @staticmethod
     def _attempts(value: Any, default: int = 1) -> int:
