@@ -333,15 +333,100 @@ class LLMAction:
             merged_contexts.extend(contexts)
         return system_prompt, merged_contexts
 
+    QUOTE_PAIRS = {
+        '"': '"',
+        "'": "'",
+        "“": "”",
+        "‘": "’",
+        "「": "」",
+        "『": "』",
+        "《": "》",
+        "`": "`",
+    }
+
+    FENCE_RE = re.compile(r"```[^\n`]*\n(.*?)```|```([^\n`]+)```", re.S)
+
     @staticmethod
-    def extract_content(raw: str) -> str:
-        start_marker = '"""'
-        end_marker = '"""'
-        start = raw.find(start_marker) + len(start_marker)
-        end = raw.find(end_marker, start)
-        if start != -1 and end != -1:
-            return raw[start:end].strip()
+    def _extract_fenced(text: str) -> str:
+        """提取 Markdown 代码块里的内容（兼容代码块前后带说明文字）。"""
+        for match in LLMAction.FENCE_RE.finditer(text):
+            inner = (match.group(1) or match.group(2) or "").strip()
+            if inner:
+                return LLMAction._strip_wrapping(inner)
         return ""
+
+    @staticmethod
+    def _strip_wrapping(text: str) -> str:
+        """去掉模型偶尔包在正文最外层的 Markdown 代码围栏或成对引号。"""
+        text = text.strip()
+        while len(text) >= 2:
+            before = text
+            # 整段被 Markdown 代码围栏包住：``` / ```text ... ```
+            if (
+                text.startswith("```")
+                and text.endswith("```")
+                and text.count("```") == 2
+            ):
+                inner = text[3:-3]
+                if "\n" in inner:
+                    # 去掉开围栏行（``` 或 ```text），只保留其后正文
+                    inner = inner.split("\n", 1)[1]
+                text = inner.strip()
+            # 未闭合或成对的三引号
+            for marker in ('"""', "'''"):
+                if text.startswith(marker):
+                    text = text[len(marker) :].strip()
+                if text.endswith(marker):
+                    text = text[: -len(marker)].strip()
+            # 成对的首尾引号（中英文）
+            if (
+                len(text) >= 2
+                and text[0] in LLMAction.QUOTE_PAIRS
+                and LLMAction.QUOTE_PAIRS[text[0]] == text[-1]
+            ):
+                text = text[1:-1].strip()
+            if text == before:
+                break
+        return text
+
+    @staticmethod
+    def extract_content(raw: str | None) -> str:
+        raw = raw or ""
+        start_marker = '"""'
+        start = raw.find(start_marker)
+        if start != -1:
+            end = raw.find(start_marker, start + len(start_marker))
+            if end != -1:
+                content = raw[start + len(start_marker) : end].strip()
+                if content:
+                    return content
+        # 模型没按三引号格式输出时，优先取代码块内容，再退化为清理首尾引号后的全文
+        fenced = LLMAction._extract_fenced(raw)
+        if fenced:
+            return fenced
+        return LLMAction._strip_wrapping(raw)
+
+    @staticmethod
+    def _attempts(value: Any, default: int = 1) -> int:
+        """把配置的重试次数换算为总尝试次数（重试 0~5 次，默认 1 次）。"""
+        try:
+            retries = int(value)
+        except (TypeError, ValueError):
+            retries = default
+        return max(0, min(retries, 5)) + 1
+
+    @staticmethod
+    def _with_retry_reminder(
+        system_prompt: str, attempt: int, requirement: str
+    ) -> str:
+        """重试时追加更强的格式提醒，首次调用保持原提示词不变。"""
+        if attempt <= 1:
+            return system_prompt
+        return LLMAction._join_prompt_parts(
+            system_prompt,
+            f"# 重试提醒（第 {attempt} 次尝试）\n"
+            f"上一次回复为空或没有按要求输出。{requirement}",
+        )
 
     async def generate_post(
         self,
@@ -382,19 +467,39 @@ class LLMAction:
 
         logger.debug(f"{system_prompt}\n\n{contexts}")
 
-        try:
-            llm_response = await provider.text_chat(
-                system_prompt=system_prompt,
-                contexts=contexts,
+        attempts = self._attempts(self.cfg.publish.post_max_retries)
+        last_raw = ""
+        for attempt in range(1, attempts + 1):
+            request_prompt = self._with_retry_reminder(
+                system_prompt,
+                attempt,
+                "本次必须严格只输出三对双引号（\"\"\"）包裹的说说正文，"
+                "不要输出解释、标题或额外说明。",
             )
-            diary = self.extract_content(llm_response.completion_text)
-            if not diary:
-                raise ValueError("LLM 生成的日记为空")
-            logger.info(f"LLM 生成的日记：{diary}")
-            return diary
+            try:
+                llm_response = await provider.text_chat(
+                    system_prompt=request_prompt,
+                    contexts=contexts,
+                )
+            except Exception as e:
+                raise ValueError(f"LLM 调用失败：{e}")
 
-        except Exception as e:
-            raise ValueError(f"LLM 调用失败：{e}")
+            raw = llm_response.completion_text or ""
+            diary = self.extract_content(raw)
+            if diary:
+                logger.info(f"LLM 生成的日记：{diary}")
+                return diary
+
+            last_raw = raw
+            logger.warning(
+                f"LLM 生成的日记为空（第 {attempt}/{attempts} 次尝试），"
+                f"原始返回：{raw[:200]!r}"
+            )
+
+        raise ValueError(
+            f"LLM 调用失败：LLM 生成的日记为空（已尝试 {attempts} 次，"
+            f"原始返回：{last_raw[:80]!r}）"
+        )
 
     async def generate_comment(
         self, post: Post, *, umo: str | None = None
@@ -421,37 +526,61 @@ class LLMAction:
                 ),
                 prompt_has_time=has_time,
             )
-
-            logger.debug(prompt)
-            # 先尝试带图片调用，若 LLM 不支持 vision 则降级为纯文本
-            try:
-                llm_response = await provider.text_chat(
-                    system_prompt=system_prompt,
-                    prompt=prompt,
-                    contexts=contexts,
-                    image_urls=post.images if post.images else None,
-                )
-            except Exception as img_err:
-                err_msg = str(img_err).lower()
-                if "image_url" in err_msg or "image" in err_msg:
-                    logger.warning(
-                        f"当前 LLM 不支持 vision，降级为纯文本评论: {img_err}"
-                    )
-                    llm_response = await provider.text_chat(
-                        system_prompt=system_prompt,
-                        prompt=prompt,
-                        contexts=contexts,
-                    )
-                else:
-                    raise
-            comment = re.sub(r"[\s\u3000]+", "", llm_response.completion_text).rstrip(
-                "。"
-            )
-            logger.info(f"LLM 生成的评论：{comment}")
-            return comment
-
         except Exception as e:
             raise ValueError(f"LLM 调用失败：{e}")
+
+        logger.debug(prompt)
+        attempts = self._attempts(self.cfg.comment.comment_max_retries)
+        use_images = bool(post.images)
+        last_raw = ""
+        for attempt in range(1, attempts + 1):
+            request_prompt = self._with_retry_reminder(
+                system_prompt,
+                attempt,
+                "本次必须只输出最终评论内容，不要解释，不要分点，不要添加额外前缀。",
+            )
+            # 先尝试带图片调用，若 LLM 不支持 vision 则降级为纯文本
+            try:
+                try:
+                    llm_response = await provider.text_chat(
+                        system_prompt=request_prompt,
+                        prompt=prompt,
+                        contexts=contexts,
+                        image_urls=post.images if use_images else None,
+                    )
+                except Exception as img_err:
+                    err_msg = str(img_err).lower()
+                    if use_images and ("image_url" in err_msg or "image" in err_msg):
+                        logger.warning(
+                            f"当前 LLM 不支持 vision，降级为纯文本评论: {img_err}"
+                        )
+                        use_images = False
+                        llm_response = await provider.text_chat(
+                            system_prompt=request_prompt,
+                            prompt=prompt,
+                            contexts=contexts,
+                        )
+                    else:
+                        raise
+            except Exception as e:
+                raise ValueError(f"LLM 调用失败：{e}")
+
+            raw = llm_response.completion_text or ""
+            comment = re.sub(r"[\s\u3000]+", "", raw).rstrip("。")
+            if comment:
+                logger.info(f"LLM 生成的评论：{comment}")
+                return comment
+
+            last_raw = raw
+            logger.warning(
+                f"LLM 生成的评论为空（第 {attempt}/{attempts} 次尝试），"
+                f"原始返回：{raw[:200]!r}"
+            )
+
+        raise ValueError(
+            f"LLM 调用失败：LLM 生成的评论为空（已尝试 {attempts} 次，"
+            f"原始返回：{last_raw[:80]!r}）"
+        )
 
     async def generate_reply(
         self,
@@ -483,17 +612,40 @@ class LLMAction:
                 ),
                 prompt_has_time=has_time,
             )
-            logger.debug(prompt)
-            llm_response = await provider.text_chat(
-                system_prompt=system_prompt,
-                prompt=prompt,
-                contexts=contexts,
-            )
-            reply = re.sub(r"[\s\u3000]+", "", llm_response.completion_text).rstrip(
-                "。"
-            )
-            logger.info(f"LLM 生成的回复：{reply}")
-            return reply
-
         except Exception as e:
             raise ValueError(f"LLM 调用失败：{e}")
+
+        logger.debug(prompt)
+        attempts = self._attempts(self.cfg.comment.reply_max_retries)
+        last_raw = ""
+        for attempt in range(1, attempts + 1):
+            request_prompt = self._with_retry_reminder(
+                system_prompt,
+                attempt,
+                "本次必须只输出最终回复内容，不要解释，不要分点，不要添加额外前缀。",
+            )
+            try:
+                llm_response = await provider.text_chat(
+                    system_prompt=request_prompt,
+                    prompt=prompt,
+                    contexts=contexts,
+                )
+            except Exception as e:
+                raise ValueError(f"LLM 调用失败：{e}")
+
+            raw = llm_response.completion_text or ""
+            reply = re.sub(r"[\s\u3000]+", "", raw).rstrip("。")
+            if reply:
+                logger.info(f"LLM 生成的回复：{reply}")
+                return reply
+
+            last_raw = raw
+            logger.warning(
+                f"LLM 生成的回复为空（第 {attempt}/{attempts} 次尝试），"
+                f"原始返回：{raw[:200]!r}"
+            )
+
+        raise ValueError(
+            f"LLM 调用失败：LLM 生成的回复为空（已尝试 {attempts} 次，"
+            f"原始返回：{last_raw[:80]!r}）"
+        )

@@ -91,6 +91,7 @@ class PublishConfig(ConfigNode):
     post_max_msg: int
     post_days: int
     group_session_pool: int
+    post_max_retries: int
 
 
 class CommentConfig(ConfigNode):
@@ -102,6 +103,8 @@ class CommentConfig(ConfigNode):
     comment_prompt: str
     reply_provider_id: str
     reply_prompt: str
+    comment_max_retries: int
+    reply_max_retries: int
 
     def is_ignore_user(self, user_id: str) -> bool:
         return user_id in self.ignore_users

@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.3.3
+
+* 写说说、评论和回评在模型返回为空或未生成有效内容时自动重试，重试时追加格式提醒；重试次数可通过 `publish.post_max_retries`、`comment.comment_max_retries`、`comment.reply_max_retries` 配置（默认各重试 1 次，0 表示关闭）。
+* 写说说提取正文时，若模型没有用三对双引号包裹，退化为去除 Markdown 代码围栏与首尾引号后的全文；仍为空时不再直接失败。
+* 生成失败时记录模型原始返回片段，便于排查。
+
 ## v3.3.2
 
 * Ignore non-aiocqhttp events in the automatic feed-reading handler to prevent `AgentWakeupEvent` errors.
